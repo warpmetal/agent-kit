@@ -293,7 +293,7 @@ test("session-export refuses a corrupt session file with a clear error", async (
     ["sandbox", "session-export", "--server", "srv_test", "--sandbox", "sbx_test"],
     { directory, fetchImpl: bff.fetchImpl },
   );
-  assert.equal(result.exitCode, 1);
+  assert.equal(result.exitCode, 3);
   assert.equal(result.stdout, "");
   assert.match(result.stderr, /logout/);
   assert.match(result.stderr, /login again/);
@@ -312,6 +312,8 @@ test("session-export refuses an oversized session without contacting the gateway
   );
   assert.equal(result.exitCode, 3);
   assert.equal(JSON.parse(result.stderr).error.code, "invalid_session");
+  assert.match(result.stderr, /too large to export \(max 16 KiB\)/);
+  assert.match(result.stderr, /Run warpmetal logout, then login again/);
   assert.equal(bff.requests.length, 0);
 });
 

@@ -2993,10 +2993,13 @@ async function handleSandboxSessionExport(options, context, stateDirectory) {
     );
   }
   const content = JSON.stringify(session);
-  if (
-    Buffer.byteLength(content, "utf8") > SESSION_EXPORT_MAX_BYTES ||
-    /[\r\0]/.test(content)
-  ) {
+  if (Buffer.byteLength(content, "utf8") > SESSION_EXPORT_MAX_BYTES) {
+    throw new CliError(
+      "The saved WarpMetal account session is too large to export (max 16 KiB). Run warpmetal logout, then login again.",
+      { exitCode: 3, code: "invalid_session" },
+    );
+  }
+  if (/[\r\0]/.test(content)) {
     throw new CliError(
       "The saved WarpMetal account session could not be exported.",
       { exitCode: 3, code: "invalid_session" },

@@ -550,6 +550,15 @@ JSON with the CLI's own bearer to the account gateway, and prints exactly
 printed. A new upload replaces the previous one for the same box; there is no
 list endpoint and the platform never returns stored session content.
 
+Exit codes are stable for automation:
+
+| Condition | Exit code |
+| --- | --- |
+| Signed out | 4 |
+| Account gateway returns 401 or 403 | 4 |
+| Account gateway returns 400, 404, or 503 | 3 |
+| Saved session is oversized (over 16 KiB) or corrupt | 3 |
+
 An order `--runtime-file` may add the closed optional setup intent beside its
 `sandboxes` array:
 
