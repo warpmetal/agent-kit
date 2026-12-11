@@ -141,6 +141,7 @@ Usage:
     --action <start|stop|restart|make_persistent|refresh_image|patch_image> --confirm <same-action>
     [--image-digest <image@sha256:digest> (patch_image only)] [--wait]
   warpmetal sandbox list|get|action|delete ...
+  warpmetal sandbox session-export --server <serverId> --sandbox <sandboxId>
   warpmetal sandbox access keygen --output <private-key-path> --confirm GENERATE
   warpmetal sandbox access grant|list|get|revoke ...
   warpmetal sandbox access refresh --server <serverId> --sandbox <sandboxId>
@@ -2947,6 +2948,81 @@ async function handleSandboxDelete(client, store, options, context) {
   return result.data.sandbox.observedState === "deleted" ? 0 : 8;
 }
 
+const SESSION_EXPORT_MAX_BYTES = 16 * 1024;
+const SESSION_FILENAME_PATTERN = /^[0-9a-f]{40}\.json$/;
+
+function exportSessionFilename(identityOrigin, accountOrigin) {
+  const digest = createHash("sha1")
+    .update(`${identityOrigin}\n${accountOrigin}\n`, "utf8")
+    .digest("hex");
+  return `${digest}.json`;
+}
+
+function publicSessionExportResult(value) {
+  if (
+    !value ||
+    value.accepted !== true ||
+    typeof value.serverId !== "string" ||
+    typeof value.sandboxId !== "string" ||
+    typeof value.replaced !== "boolean"
+  ) {
+    throw new CliError(
+      "The account gateway returned an invalid session export response.",
+      { exitCode: 3, code: "invalid_response" },
+    );
+  }
+  return {
+    accepted: value.accepted,
+    serverId: value.serverId,
+    sandboxId: value.sandboxId,
+    replaced: value.replaced,
+  };
+}
+
+async function handleSandboxSessionExport(options, context, stateDirectory) {
+  const serverId = stringOption(options, "server", { required: true });
+  const sandboxId = stringOption(options, "sandbox", { required: true });
+  const account = accountSessionContext(
+    accountOptions(options, context, stateDirectory),
+  );
+  const session = await account.store.read();
+  if (!session) {
+    throw new CliError(
+      "Not signed in. Run warpmetal login, then export the sandbox session again.",
+      { exitCode: 4, code: "login_required" },
+    );
+  }
+  const filename = exportSessionFilename(
+    account.identityOrigin,
+    account.accountOrigin,
+  );
+  if (!SESSION_FILENAME_PATTERN.test(filename)) {
+    throw new CliError(
+      "The saved WarpMetal account session could not be exported.",
+      { exitCode: 3, code: "invalid_session" },
+    );
+  }
+  const content = JSON.stringify(session);
+  if (
+    Buffer.byteLength(content, "utf8") > SESSION_EXPORT_MAX_BYTES ||
+    /[\r\0]/.test(content)
+  ) {
+    throw new CliError(
+      "The saved WarpMetal account session could not be exported.",
+      { exitCode: 3, code: "invalid_session" },
+    );
+  }
+  const result = await new AccountGatewayClient({
+    accountOrigin: account.accountOrigin,
+    accessToken: session.accessToken,
+    scopes: session.scopes,
+    fetchImpl: context.fetchImpl,
+  }).exportAgentBoxSession({ serverId, sandboxId, filename, content });
+  const output = publicSessionExportResult(result);
+  emit(context.stdout, output, context.json, JSON.stringify(output));
+  return 0;
+}
+
 async function handleAccessKeygen(options, context) {
   if (stringOption(options, "confirm", { required: true }) !== "GENERATE") {
     throw new CliError("Confirm SSH key generation with --confirm GENERATE.", {
@@ -3775,6 +3851,15 @@ async function dispatch(positionals, options, passthrough, context) {
         "timeout-seconds",
       ]);
       return handleSandboxDelete(client, store, options, context);
+    case "sandbox session-export":
+      rejectUnknownOptions(options, [
+        ...COMMON_OPTIONS,
+        "identity-url",
+        "account-url",
+        "server",
+        "sandbox",
+      ]);
+      return handleSandboxSessionExport(options, context, stateDir);
     case "sandbox access keygen":
       rejectUnknownOptions(options, [...COMMON_OPTIONS, "output", "confirm"]);
       return handleAccessKeygen(options, context);

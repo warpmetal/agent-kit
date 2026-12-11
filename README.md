@@ -534,6 +534,22 @@ authenticate a worker and does not activate Managed Agents. Cursor CLI remains
 manual and unavailable as an automatic profile until separately qualified later.
 Gemini CLI remains manual.
 
+### Exporting the CLI session to an Agent Box
+
+`warpmetal sandbox session-export` uploads the active account session — the
+same file `auth status` reads from the private state directory — for one Agent
+Box, so agent runtimes can attach it when a controller prepares:
+
+```sh
+warpmetal sandbox session-export --server <serverId> --sandbox <sandboxId> --json
+```
+
+The command requires a signed-in account with `cli:write`, sends the session
+JSON with the CLI's own bearer to the account gateway, and prints exactly
+`{accepted, serverId, sandboxId, replaced}`. The session content is never
+printed. A new upload replaces the previous one for the same box; there is no
+list endpoint and the platform never returns stored session content.
+
 An order `--runtime-file` may add the closed optional setup intent beside its
 `sandboxes` array:
 
