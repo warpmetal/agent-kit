@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import test from "node:test";
 
 import { main } from "../src/cli.js";
@@ -27,14 +27,6 @@ function sessionKey(identityOrigin, accountOrigin) {
   return createHash("sha256")
     .update(`${identityOrigin}\n${accountOrigin}\n`, "utf8")
     .digest("hex");
-}
-
-// The platform accepts only 40-hex session filenames; the CLI derives one
-// from the active auth origins with SHA-1.
-function exportFilename(identityOrigin, accountOrigin) {
-  return `${createHash("sha1")
-    .update(`${identityOrigin}\n${accountOrigin}\n`, "utf8")
-    .digest("hex")}.json`;
 }
 
 function sessionValue(overrides = {}) {
@@ -103,7 +95,7 @@ async function runExport(args, { directory, fetchImpl }) {
 
 test("session-export uploads the active CLI session and prints exactly the acceptance envelope", async () => {
   const directory = await mkdtemp(join(tmpdir(), "warpmetal-session-export-"));
-  await writeSession(directory);
+  const sessionPath = await writeSession(directory);
   const bff = scriptedBff();
   const result = await runExport(
     ["sandbox", "session-export", "--server", "srv_test", "--sandbox", "sbx_test", "--json"],
@@ -120,9 +112,9 @@ test("session-export uploads the active CLI session and prints exactly the accep
   const body = JSON.parse(request.init.body);
   assert.equal(body.serverId, "srv_test");
   assert.equal(body.sandboxId, "sbx_test");
-  assert.equal(body.filename, exportFilename(IDENTITY_ORIGIN, ACCOUNT_ORIGIN));
-  assert.match(body.filename, /^[0-9a-f]{40}\.json$/);
-  assert.match(body.filename, /^[0-9a-f]{40}\.json$/);
+  assert.equal(body.filename, `${sessionKey(IDENTITY_ORIGIN, ACCOUNT_ORIGIN)}.json`);
+  assert.equal(body.filename, basename(sessionPath));
+  assert.match(body.filename, /^[0-9a-f]{64}\.json$/);
   assert.equal(typeof body.content, "string");
   assert.ok(!/[\r\0]/.test(body.content));
   assert.ok(Buffer.byteLength(body.content, "utf8") <= 16 * 1024);
@@ -213,7 +205,7 @@ test("session-export selects the session file matching the active auth status or
   );
   assert.equal(result.exitCode, 0, result.stderr);
   const body = JSON.parse(bff.requests[0].init.body);
-  assert.equal(body.filename, exportFilename(IDENTITY_ORIGIN, ACCOUNT_ORIGIN));
+  assert.equal(body.filename, `${sessionKey(IDENTITY_ORIGIN, ACCOUNT_ORIGIN)}.json`);
   assert.equal(JSON.parse(body.content).accessToken, "export-access-token");
 });
 
@@ -246,7 +238,7 @@ test("session-export honors identity-url and account-url origin overrides", asyn
   );
   assert.equal(result.exitCode, 0, result.stderr);
   const body = JSON.parse(bff.requests[0].init.body);
-  assert.equal(body.filename, exportFilename(customIdentity, customAccount));
+  assert.equal(body.filename, `${sessionKey(customIdentity, customAccount)}.json`);
   assert.equal(JSON.parse(body.content).accessToken, "custom-origin-token");
 });
 

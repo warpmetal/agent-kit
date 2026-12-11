@@ -2949,14 +2949,7 @@ async function handleSandboxDelete(client, store, options, context) {
 }
 
 const SESSION_EXPORT_MAX_BYTES = 16 * 1024;
-const SESSION_FILENAME_PATTERN = /^[0-9a-f]{40}\.json$/;
-
-function exportSessionFilename(identityOrigin, accountOrigin) {
-  const digest = createHash("sha1")
-    .update(`${identityOrigin}\n${accountOrigin}\n`, "utf8")
-    .digest("hex");
-  return `${digest}.json`;
-}
+const SESSION_FILENAME_PATTERN = /^[0-9a-f]{64}\.json$/;
 
 function publicSessionExportResult(value) {
   if (
@@ -2992,10 +2985,7 @@ async function handleSandboxSessionExport(options, context, stateDirectory) {
       { exitCode: 4, code: "login_required" },
     );
   }
-  const filename = exportSessionFilename(
-    account.identityOrigin,
-    account.accountOrigin,
-  );
+  const filename = basename(account.store.path);
   if (!SESSION_FILENAME_PATTERN.test(filename)) {
     throw new CliError(
       "The saved WarpMetal account session could not be exported.",

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { execFile as execFileCallback } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, readdir } from "node:fs/promises";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -120,7 +121,16 @@ test("session-export uploads the stored CLI session through the account gateway 
     assert.equal(first.authorization, "Bearer cli-session-export-secret");
     assert.equal(first.body.serverId, "srv_export");
     assert.equal(first.body.sandboxId, "sbx_export");
-    assert.match(first.body.filename, /^[0-9a-f]{40}\.json$/);
+    assert.equal(
+      first.body.filename,
+      `${createHash("sha256").update(`${base}\n${base}\n`, "utf8").digest("hex")}.json`,
+    );
+    assert.match(first.body.filename, /^[0-9a-f]{64}\.json$/);
+    const sessionFiles = (await readdir(join(state, "account-sessions"))).filter(
+      (name) => name.endsWith(".json"),
+    );
+    assert.equal(sessionFiles.length, 1);
+    assert.equal(first.body.filename, sessionFiles[0]);
     assert.ok(!/[\r\0]/.test(first.body.content));
     assert.ok(Buffer.byteLength(first.body.content, "utf8") <= 16 * 1024);
     const content = JSON.parse(first.body.content);
