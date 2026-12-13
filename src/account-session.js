@@ -64,7 +64,7 @@ function validateSession(value, identityOrigin, accountOrigin) {
   ) {
     throw new CliError(
       "The saved WarpMetal account session is invalid. Run warpmetal logout, then login again.",
-      { code: "invalid_session" },
+      { exitCode: 3, code: "invalid_session" },
     );
   }
   return value;
@@ -109,7 +109,7 @@ export class AccountSessionStore {
       if (error instanceof CliError) throw error;
       throw new CliError(
         "The saved WarpMetal account session could not be read. Run warpmetal logout, then login again.",
-        { code: "invalid_session" },
+        { exitCode: 3, code: "invalid_session" },
       );
     }
   }

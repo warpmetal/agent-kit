@@ -15,9 +15,22 @@ function safeGatewayCode(data) {
     : "unavailable";
 }
 
+const AGENT_BOX_SESSION_ERROR_CODES = Object.freeze({
+  400: "invalid_session",
+  401: "login_required",
+  403: "insufficient_scope",
+  404: "sandbox_not_found",
+  503: "unavailable",
+});
+
 function allowedAccountRoute(method, path) {
   if (typeof path !== "string" || !path.startsWith("/")) return false;
-  if (method === "POST") return path === "/account/cli/orders";
+  if (method === "POST") {
+    return (
+      path === "/account/cli/orders" ||
+      path === "/internal/account/agent-box-session"
+    );
+  }
   if (method !== "GET") return false;
   return (
     [
@@ -53,7 +66,7 @@ export class AccountGatewayClient {
     this.timeoutMs = timeoutMs;
   }
 
-  async request(method, path, { body, idempotencyKey } = {}) {
+  async request(method, path, { body, idempotencyKey, errorCodes } = {}) {
     if (!allowedAccountRoute(method, path)) {
       throw new CliError("The requested account gateway route is not allowed.", {
         exitCode: 2,
@@ -106,7 +119,8 @@ export class AccountGatewayClient {
       });
     }
     if (!response.ok) {
-      const code = safeGatewayCode(data);
+      const code =
+        (errorCodes && errorCodes[response.status]) || safeGatewayCode(data);
       throw new CliError(`Account request failed: ${code} (HTTP ${response.status}).`, {
         exitCode: response.status === 401 || response.status === 403 ? 4 : 3,
         code,
@@ -143,6 +157,19 @@ export class AccountGatewayClient {
       });
     }
     return this.request("POST", "/account/cli/orders", { body, idempotencyKey });
+  }
+
+  exportAgentBoxSession({ serverId, sandboxId, filename, content }) {
+    if (!this.scopes.includes("cli:write")) {
+      throw new CliError("This account session does not include cli:write.", {
+        exitCode: 4,
+        code: "insufficient_scope",
+      });
+    }
+    return this.request("POST", "/internal/account/agent-box-session", {
+      body: { serverId, sandboxId, filename, content },
+      errorCodes: AGENT_BOX_SESSION_ERROR_CODES,
+    });
   }
 }
 
