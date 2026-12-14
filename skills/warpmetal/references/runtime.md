@@ -202,6 +202,37 @@ immutable SHA-256 digest; tags alone are refused. `--image-digest` is supported
 only for `patch_image`. Its wait requires the exact requested observed digest
 and the accepted generation, so a still-running old container is not completion.
 
+`sandbox list` and `sandbox get` expose each sandbox's `imageUpdate` projection;
+human output adds
+`harness update available - run warpmetal sandbox update --server <serverId> --sandbox <sandboxId>`
+when an update is available, and `--json` passes `imageUpdate` through
+unchanged. Update a sandbox to the current immutable production image without
+supplying a digest:
+
+```sh
+warpmetal sandbox update \
+  --server <serverId> \
+  --sandbox <sandboxId> \
+  --wait \
+  --json
+```
+
+The command reads the production target from the sandbox's own `imageUpdate`
+projection and never accepts a caller-supplied digest. A `current` image is a
+truthful no-op. An `available` update sends the existing `patch_image` action
+with exact confirmation while keeping the incarnation generation, so setup,
+workspace, and continuity records stay valid; active sessions briefly
+disconnect. Without `--wait`, an accepted patch or an already-updating sandbox
+reports `state: "updating"` and exits 0. With `--wait`, it polls until
+`imageUpdate.state` is `current`; the default 240-second bound can be changed
+with `--timeout-seconds <n>`, and expiry exits 8 with code
+`sandbox_update_timeout`. An `unsupported` or `unknown` projection, or an older
+backend without `imageUpdate`, exits 5 with code
+`sandbox_image_refresh_unsupported` and guidance to upgrade the Agent Runtime
+to >= 0.1.24 or create a new sandbox; it never claims an update. Starting or
+restarting a sandbox on a refresh-capable Runtime also schedules the same
+in-place image patch when the sandbox image is behind.
+
 Manual deletion is irreversible:
 
 ```sh

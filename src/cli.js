@@ -79,6 +79,9 @@ const SANDBOX_TERMINAL_STATES = new Set([
   "deleted",
   "failed",
 ]);
+const SANDBOX_UPDATE_DEFAULT_TIMEOUT_SECONDS = 240;
+const IMMUTABLE_IMAGE_REFERENCE =
+  /^[a-z0-9][a-z0-9._:\/-]*@sha256:[a-f0-9]{64}$/;
 const GRANT_TERMINAL_STATES = new Set(["applied", "revoked", "failed"]);
 const TOOL_SETUP_TERMINAL_STATES = new Set(["ready", "failed", "cancelled"]);
 const COMMON_OPTIONS = ["base-url", "json", "state-dir", "help"];
@@ -140,7 +143,9 @@ Usage:
   warpmetal sandbox action --server <serverId> --sandbox <sandboxId>
     --action <start|stop|restart|make_persistent|refresh_image|patch_image> --confirm <same-action>
     [--image-digest <image@sha256:digest> (patch_image only)] [--wait]
-  warpmetal sandbox list|get|action|delete ...
+  warpmetal sandbox update --server <serverId> --sandbox <sandboxId>
+    [--wait] [--timeout-seconds <n>]
+  warpmetal sandbox list|get|action|update|delete ...
   warpmetal sandbox session-export --server <serverId> --sandbox <sandboxId>
   warpmetal sandbox access keygen --output <private-key-path> --confirm GENERATE
   warpmetal sandbox access grant|list|get|revoke ...
@@ -228,6 +233,24 @@ Sandbox tool profiles:
 
   warpmetal agent install installs only the bundled WarpMetal skill; it does not
   install sandbox tools or change a sandbox tool profile.
+
+Sandbox harness updates:
+  warpmetal sandbox update patches a sandbox to the current immutable
+  production image in place, keeping its incarnation generation, workspace,
+  setup, and continuity records. The CLI reads the production target from the
+  sandbox's own imageUpdate projection and never accepts a caller-supplied
+  digest. A current image is a truthful no-op. An available update sends the
+  existing patch_image action with exact confirmation; --wait polls until the
+  sandbox reports current. Updating without --wait exits 0 after reporting
+  progress. An unsupported or unknown update state, or an older backend
+  without imageUpdate, exits 5 with code sandbox_image_refresh_unsupported and
+  guidance to upgrade the Agent Runtime to >= 0.1.24 or create a new sandbox;
+  no update is claimed. A bounded --wait timeout (default 240 seconds) exits 8
+  with code sandbox_update_timeout. Starting or restarting a sandbox on a
+  refresh-capable Runtime also schedules the same in-place image patch when
+  the sandbox image is behind. sandbox list and sandbox get human output shows
+  a harness update hint when an update is available; --json passes
+  imageUpdate through unchanged.
 
 Sandbox SSH aliases:
   Refresh the authenticated connection profile before refreshing an existing
@@ -650,6 +673,75 @@ async function pollSandbox(
       return result;
     }
     ensureBeforeDeadline(deadline, `Sandbox ${sandboxId}`);
+    await delay(suggestedDelay(result));
+  }
+}
+
+function sandboxImageUpdateProjection(sandbox) {
+  const value = sandbox?.imageUpdate;
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value
+    : undefined;
+}
+
+function sandboxHarnessUpdateHint(serverId, sandbox) {
+  if (sandboxImageUpdateProjection(sandbox)?.state !== "available") {
+    return undefined;
+  }
+  return `harness update available - run warpmetal sandbox update --server ${serverId} --sandbox ${sandbox.id}`;
+}
+
+function sandboxImageRefreshUnsupported(sandboxId, detail) {
+  return new CliError(
+    `Harness image update is unavailable for sandbox ${sandboxId}: ${detail} Upgrade the Agent Runtime to >= 0.1.24 or create a new sandbox; no update was attempted.`,
+    { exitCode: 5, code: "sandbox_image_refresh_unsupported" },
+  );
+}
+
+function sandboxImageIsCurrent(sandbox, targetImageDigest) {
+  const imageUpdate = sandboxImageUpdateProjection(sandbox);
+  if (imageUpdate?.state === "current") return true;
+  if (typeof targetImageDigest !== "string") return false;
+  return (
+    imageUpdate?.currentImageDigest === targetImageDigest ||
+    sandbox?.imageDigest === targetImageDigest
+  );
+}
+
+async function pollSandboxImageUpdate(
+  client,
+  serverId,
+  sandboxId,
+  token,
+  timeoutSeconds,
+  targetImageDigest,
+  transitions,
+) {
+  const deadline = timeoutDeadline(timeoutSeconds);
+  while (true) {
+    const result = await client.getSandbox(serverId, sandboxId, token);
+    const sandbox = result.data?.sandbox;
+    if (!sandbox || typeof sandbox !== "object" || Array.isArray(sandbox)) {
+      throw new CliError("WarpMetal returned an invalid sandbox response.", {
+        exitCode: 3,
+        code: "invalid_response",
+      });
+    }
+    const state = sandboxImageUpdateProjection(sandbox)?.state;
+    if (
+      typeof state === "string" &&
+      state.length > 0 &&
+      transitions.at(-1) !== state
+    ) {
+      transitions.push(state);
+    }
+    if (sandboxImageIsCurrent(sandbox, targetImageDigest)) return result;
+    if (Date.now() >= deadline) {
+      throw new CliError(
+        `Sandbox ${sandboxId} did not reach the current harness image before the timeout (last state: ${state ?? "unknown"}).`,
+        { exitCode: 8, code: "sandbox_update_timeout" },
+      );
+    }
     await delay(suggestedDelay(result));
   }
 }
@@ -2788,7 +2880,10 @@ async function handleSandboxList(client, store, options, context) {
     result.data,
     context.json,
     result.data.sandboxes
-      .map((item) => `${item.id} ${item.name} ${item.observedState}`)
+      .map((item) => {
+        const hint = sandboxHarnessUpdateHint(serverId, item);
+        return `${item.id} ${item.name} ${item.observedState}${hint ? `\n${hint}` : ""}`;
+      })
       .join("\n"),
   );
   return 0;
@@ -2808,18 +2903,19 @@ async function handleSandboxGet(client, store, options, context) {
       )
     : await client.getSandbox(serverId, sandboxId, token);
   await store.saveSandboxes(serverId, [result.data.sandbox]);
+  const hint = sandboxHarnessUpdateHint(serverId, result.data.sandbox);
   emit(
     context.stdout,
     result.data,
     context.json,
-    `${sandboxId}: ${result.data.sandbox.observedState}`,
+    `${sandboxId}: ${result.data.sandbox.observedState}${hint ? `\n${hint}` : ""}`,
   );
   return result.data.sandbox.observedState === "failed" ? 5 : 0;
 }
 
 function validateImmutableImageReference(reference) {
   // Keep the canonical backend runtime.IMAGE_DIGEST full-match semantics.
-  const match = /^[a-z0-9][a-z0-9._:\/-]*@sha256:[a-f0-9]{64}$/.exec(reference);
+  const match = IMMUTABLE_IMAGE_REFERENCE.exec(reference);
   if (match?.[0] !== reference) {
     throw new CliError(
       "--image-digest requires an immutable digest-pinned image reference ending in @sha256:<64 lowercase hex characters>.",
@@ -2827,6 +2923,208 @@ function validateImmutableImageReference(reference) {
     );
   }
   return reference;
+}
+
+function sandboxUpdateOutput({
+  updated,
+  state,
+  serverId,
+  sandboxId,
+  imageDigest,
+  targetImageDigest,
+  action,
+  imageUpdate,
+  receipt,
+  transitions,
+}) {
+  return {
+    updated,
+    state,
+    serverId,
+    sandboxId,
+    imageDigest: typeof imageDigest === "string" ? imageDigest : null,
+    targetImageDigest:
+      typeof targetImageDigest === "string" ? targetImageDigest : null,
+    ...(action ? { action } : {}),
+    ...(imageUpdate ? { imageUpdate } : {}),
+    ...(receipt ? { sandbox: receipt } : {}),
+    transitions: [...transitions],
+  };
+}
+
+function sandboxUpdateHuman(output) {
+  const { updated, state, sandboxId, imageDigest, targetImageDigest, transitions } =
+    output;
+  const progression = transitions.join(" -> ");
+  if (state === "current" && !updated) {
+    if (transitions.length > 1) {
+      return `Sandbox ${sandboxId}: harness update ${progression}; image ${imageDigest}.`;
+    }
+    return `Sandbox ${sandboxId} is already on the current harness image (${imageDigest}).`;
+  }
+  if (state === "current") {
+    return `Sandbox ${sandboxId}: harness update ${progression}; image ${imageDigest}.`;
+  }
+  if (updated) {
+    return `Sandbox ${sandboxId}: harness update started (patch_image; ${progression}); target ${targetImageDigest}. Run again with --wait to confirm the image becomes current.`;
+  }
+  return `Sandbox ${sandboxId}: harness update in progress (${progression}); target ${targetImageDigest}.`;
+}
+
+async function handleSandboxUpdate(client, store, options, context) {
+  const serverId = stringOption(options, "server", { required: true });
+  const sandboxId = stringOption(options, "sandbox", { required: true });
+  const token = await requireServerToken(store, serverId, options, context.env);
+  const wait = booleanOption(options, "wait");
+  const timeoutSeconds = integerOption(
+    options,
+    "timeout-seconds",
+    SANDBOX_UPDATE_DEFAULT_TIMEOUT_SECONDS,
+  );
+  let result = await client.getSandbox(serverId, sandboxId, token);
+  let sandbox = result.data?.sandbox;
+  if (!sandbox || typeof sandbox !== "object" || Array.isArray(sandbox)) {
+    throw new CliError("WarpMetal returned an invalid sandbox response.", {
+      exitCode: 3,
+      code: "invalid_response",
+    });
+  }
+  const transitions = [];
+  const recordState = (value) => {
+    if (
+      typeof value === "string" &&
+      value.length > 0 &&
+      transitions.at(-1) !== value
+    ) {
+      transitions.push(value);
+    }
+  };
+  let imageUpdate = sandboxImageUpdateProjection(sandbox);
+  recordState(imageUpdate?.state);
+  if (!imageUpdate) {
+    throw sandboxImageRefreshUnsupported(
+      sandboxId,
+      "WarpMetal did not report harness image update status (older backend).",
+    );
+  }
+  const state = imageUpdate.state;
+  if (state === "current") {
+    const output = sandboxUpdateOutput({
+      updated: false,
+      state: "current",
+      serverId,
+      sandboxId,
+      imageDigest: sandbox.imageDigest ?? imageUpdate.currentImageDigest,
+      targetImageDigest: imageUpdate.targetImageDigest,
+      imageUpdate,
+      transitions,
+    });
+    await store.saveSandboxes(serverId, [sandbox]);
+    emit(context.stdout, output, context.json, sandboxUpdateHuman(output));
+    return 0;
+  }
+  if (state === "unsupported") {
+    throw sandboxImageRefreshUnsupported(
+      sandboxId,
+      `the Agent Runtime does not support image refresh${imageUpdate.reason ? ` (${imageUpdate.reason})` : ""}.`,
+    );
+  }
+  if (state === "unknown") {
+    throw sandboxImageRefreshUnsupported(
+      sandboxId,
+      `the server could not determine the production image target or Agent Runtime refresh capability${imageUpdate.reason ? ` (${imageUpdate.reason})` : ""}.`,
+    );
+  }
+  if (state !== "available" && state !== "updating") {
+    throw sandboxImageRefreshUnsupported(
+      sandboxId,
+      `WarpMetal reported an unrecognized harness image update state (${String(state)}).`,
+    );
+  }
+  let targetImageDigest = imageUpdate.targetImageDigest;
+  let updated = false;
+  if (state === "available") {
+    if (imageUpdate.refreshSupported === false) {
+      throw sandboxImageRefreshUnsupported(
+        sandboxId,
+        "the Agent Runtime does not support image refresh.",
+      );
+    }
+    if (
+      imageUpdate.action !== undefined &&
+      imageUpdate.action !== null &&
+      imageUpdate.action !== "patch_image"
+    ) {
+      throw sandboxImageRefreshUnsupported(
+        sandboxId,
+        `the server proposed an unsupported harness image update action (${String(imageUpdate.action)}).`,
+      );
+    }
+    if (typeof targetImageDigest !== "string" || targetImageDigest.length === 0) {
+      throw sandboxImageRefreshUnsupported(
+        sandboxId,
+        "the server did not report a production target image digest.",
+      );
+    }
+    if (IMMUTABLE_IMAGE_REFERENCE.exec(targetImageDigest)?.[0] !== targetImageDigest) {
+      throw new CliError(
+        "WarpMetal returned an invalid harness image target digest; no update was attempted.",
+        { exitCode: 3, code: "invalid_response" },
+      );
+    }
+    const key =
+      stringOption(options, "idempotency-key") ||
+      idempotencyKey("sandbox-patch_image");
+    result = await client.sandboxAction(
+      serverId,
+      sandboxId,
+      "patch_image",
+      token,
+      key,
+      targetImageDigest,
+    );
+    const accepted = result.data?.sandbox;
+    if (!accepted || typeof accepted !== "object" || Array.isArray(accepted)) {
+      throw new CliError(
+        "WarpMetal returned an invalid sandbox action response.",
+        { exitCode: 3, code: "invalid_response" },
+      );
+    }
+    sandbox = accepted;
+    imageUpdate = sandboxImageUpdateProjection(sandbox);
+    updated = true;
+    recordState(imageUpdate?.state ?? "updating");
+  }
+  if (wait) {
+    result = await pollSandboxImageUpdate(
+      client,
+      serverId,
+      sandboxId,
+      token,
+      timeoutSeconds,
+      targetImageDigest,
+      transitions,
+    );
+    sandbox = result.data.sandbox;
+    imageUpdate = sandboxImageUpdateProjection(sandbox);
+  }
+  const finalState =
+    wait || imageUpdate?.state === "current" ? "current" : "updating";
+  const output = sandboxUpdateOutput({
+    updated,
+    state: finalState,
+    serverId,
+    sandboxId,
+    imageDigest: sandbox.imageDigest ?? imageUpdate?.currentImageDigest,
+    targetImageDigest: imageUpdate?.targetImageDigest ?? targetImageDigest,
+    action: updated ? "patch_image" : undefined,
+    imageUpdate,
+    receipt: updated ? sandbox : undefined,
+    transitions,
+  });
+  await store.saveSandboxes(serverId, [sandbox]);
+  emit(context.stdout, output, context.json, sandboxUpdateHuman(output));
+  return 0;
 }
 
 async function handleSandboxAction(client, store, options, context) {
@@ -3832,6 +4130,17 @@ async function dispatch(positionals, options, passthrough, context) {
         "timeout-seconds",
       ]);
       return handleSandboxAction(client, store, options, context);
+    case "sandbox update":
+      rejectUnknownOptions(options, [
+        ...COMMON_OPTIONS,
+        "server",
+        "sandbox",
+        "token-file",
+        "idempotency-key",
+        "wait",
+        "timeout-seconds",
+      ]);
+      return handleSandboxUpdate(client, store, options, context);
     case "sandbox delete":
       rejectUnknownOptions(options, [
         ...COMMON_OPTIONS,

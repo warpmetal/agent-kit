@@ -430,6 +430,15 @@ See the complete [Work commands](docs/agent-work-cli.md),
   incarnation generation. It briefly disconnects active sessions; the wait
   requires the exact requested image digest even when the old container is
   still running at that generation. Other actions refuse `--image-digest`.
+- `sandbox update` reads the sandbox's own `imageUpdate` projection and never
+  accepts a caller-supplied digest. A current image is a truthful no-op; an
+  available update sends the production target through the existing
+  `patch_image` action; `updating` reports progress or waits for `current`. An
+  unsupported or unknown projection, or an older backend without
+  `imageUpdate`, exits 5 with code `sandbox_image_refresh_unsupported` and
+  guidance instead of claiming an update. Starting or restarting an older
+  sandbox on a refresh-capable Runtime also schedules the same in-place image
+  patch.
 - Guarded reload powers the server off first. Runtime-enabled reload requires a
   second acknowledgment because all sandbox workspaces are erased. WarpMetal
   places the approved signed Runtime bootstrap in reload cloud-init
@@ -502,6 +511,41 @@ warpmetal sandbox access keygen \
   --confirm GENERATE \
   --json
 ```
+
+### Update a sandbox harness image
+
+`sandbox list` and `sandbox get` include each sandbox's `imageUpdate`
+projection. Human output adds
+`harness update available - run warpmetal sandbox update --server <serverId> --sandbox <sandboxId>`
+when an update is available; `--json` passes `imageUpdate` through unchanged.
+
+```sh
+warpmetal sandbox update --server <serverId> --sandbox <sandboxId> --wait --json
+```
+
+`sandbox update` reads the sandbox's own `imageUpdate` projection and never
+accepts a caller-supplied image digest. A `current` image prints a truthful
+no-op and exits 0. An `available` update sends the existing `patch_image`
+action with exact `confirm: "patch_image"` confirmation and the projection's
+`targetImageDigest`; the in-place patch keeps the incarnation generation, so
+workspace, setup, and continuity records stay valid while active sessions
+briefly disconnect. Without `--wait`, both an accepted patch and an
+already-updating sandbox exit 0 while reporting `state: "updating"`. With
+`--wait`, the CLI polls until `imageUpdate.state` is `current`; the default
+bound is 240 seconds (`--timeout-seconds <n>`), and an expired wait exits 8
+with code `sandbox_update_timeout`. An `unsupported` or `unknown` projection,
+or an older backend without `imageUpdate`, exits 5 with code
+`sandbox_image_refresh_unsupported` and guidance to upgrade the Agent Runtime
+to >= 0.1.24 or create a new sandbox; no update is claimed. The mutation sends
+an `Idempotency-Key` header by default (`--idempotency-key <key>` overrides
+it). Starting or restarting a sandbox on a refresh-capable Runtime also
+schedules the same in-place image patch when its image is behind.
+
+JSON output reports `updated` (whether this invocation sent `patch_image`),
+`state` (`current` or `updating`), `serverId`, `sandboxId`, the observed
+`imageDigest`, `targetImageDigest`, the latest `imageUpdate`, the observed
+state `transitions`, and the accepted or final `sandbox` receipt when an
+update was sent.
 
 ### Registered sandbox tools
 

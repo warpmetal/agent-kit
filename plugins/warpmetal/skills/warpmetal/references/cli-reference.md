@@ -345,6 +345,9 @@ warpmetal sandbox action \
   --server <serverId> --sandbox <sandboxId> \
   --action <start|stop|restart|make_persistent|refresh_image|patch_image> --confirm <same-action> \
   [--image-digest <image@sha256:digest>] [--wait] --json
+warpmetal sandbox update \
+  --server <serverId> --sandbox <sandboxId> \
+  [--wait] [--timeout-seconds <n>] --json
 warpmetal sandbox delete \
   --server <serverId> --sandbox <sandboxId> --confirm DELETE [--wait] --json
 
@@ -353,6 +356,23 @@ warpmetal tools install --server <serverId> --sandbox <sandboxId> --profile <pro
   [--idempotency-key <key>] [--wait] [--timeout-seconds <n>] --json
 warpmetal tools status --server <serverId> [--wait] [--timeout-seconds <n>] --json
 ```
+
+`sandbox list` and `sandbox get` include each sandbox's `imageUpdate`
+projection; `--json` passes it through unchanged and human output adds
+`harness update available - run warpmetal sandbox update --server <serverId> --sandbox <sandboxId>`
+when an update is available. `sandbox update` reads that projection and never
+accepts a caller-supplied digest. A `current` image is a truthful no-op; an
+`available` update sends the existing `patch_image` action with exact
+confirmation and the projection's `targetImageDigest` while keeping the
+incarnation generation. Without `--wait`, accepted or already-updating states
+exit 0 reporting `state: "updating"`; with `--wait`, the CLI polls until
+`imageUpdate.state` is `current` (default 240-second bound, exit 8 code
+`sandbox_update_timeout` on expiry). An `unsupported` or `unknown` projection,
+or an older backend without `imageUpdate`, exits 5 with code
+`sandbox_image_refresh_unsupported` and guidance to upgrade the Agent Runtime
+to >= 0.1.24 or create a new sandbox; no update is claimed. Starting or
+restarting a sandbox on a refresh-capable Runtime also schedules the same
+in-place image patch when its image is behind.
 
 CLI 0.8.8 manages owner-facing VPS host trust during `runtime install`. With no
 pin for the exact server trust epoch, the confirmed install performs one
