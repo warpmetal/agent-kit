@@ -217,21 +217,32 @@ warpmetal sandbox update \
   --json
 ```
 
-The command reads the production target from the sandbox's own `imageUpdate`
-projection and never accepts a caller-supplied digest. A `current` image is a
-truthful no-op. An `available` update sends the existing `patch_image` action
-with exact confirmation while keeping the incarnation generation, so setup,
-workspace, and continuity records stay valid; active sessions briefly
-disconnect. Without `--wait`, an accepted patch or an already-updating sandbox
-reports `state: "updating"` and exits 0. With `--wait`, it polls until
-`imageUpdate.state` is `current`; the default 240-second bound can be changed
-with `--timeout-seconds <n>`, and expiry exits 8 with code
-`sandbox_update_timeout`. An `unsupported` or `unknown` projection, or an older
+The command reads the production target from the sandbox's own closed 7-key
+`imageUpdate` projection and never accepts a caller-supplied digest. A
+malformed projection exits 3 with code `invalid_response` before any
+`patch_image` request. A `current` image is a truthful no-op. An `available`
+update sends the existing `patch_image` action with exact confirmation while
+keeping the incarnation generation, so setup, workspace, and continuity records
+stay valid; active sessions briefly disconnect. Without `--wait`, an accepted
+patch or an already-updating sandbox reports `state: "updating"` and exits 0.
+With `--wait`, it converges only when `imageUpdate.state` is `current` and the
+observed image equals the target; output `state` comes from the final
+projection and is never forced to `current`. The default 240-second bound
+(`--timeout-seconds <n>`) includes the initial read, patch, and poll sleeps
+(each clamped to the deadline); expiry exits 8 with code
+`sandbox_update_timeout`. A target that rotates mid-wait exits 5 with code
+`sandbox_image_target_changed` and re-run guidance; a poll reporting
+`unsupported`, `unknown`, or a terminal sandbox state exits 5 with code
+`sandbox_update_failed`. An `unsupported` or `unknown` projection, or an older
 backend without `imageUpdate`, exits 5 with code
-`sandbox_image_refresh_unsupported` and guidance to upgrade the Agent Runtime
-to >= 0.1.24 or create a new sandbox; it never claims an update. Starting or
-restarting a sandbox on a refresh-capable Runtime also schedules the same
-in-place image patch when the sandbox image is behind.
+`sandbox_image_refresh_unsupported` and reason-specific guidance: upgrade the
+Agent Runtime to >= 0.1.24 or create a new sandbox for
+`runtime_not_refresh_capable`; the sandbox is being removed/expired for
+`sandbox_not_active`; configure/retry for `target_image_unavailable`; upgrade
+the Runtime or retry for `runtime_version_unknown`; update the WarpMetal
+backend/CLI or create a new sandbox when `imageUpdate` is missing. It never
+claims an update. Starting or restarting a sandbox on a refresh-capable Runtime
+also schedules the same in-place image patch when the sandbox image is behind.
 
 Manual deletion is irreversible:
 

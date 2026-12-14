@@ -338,6 +338,63 @@ test("sandbox update --wait polls until the harness image is current", async () 
   }
 });
 
+test("sandbox update --wait requires both current state and the observed target image", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "warpmetal-sandbox-update-"));
+  const available = sandboxFor("available");
+  const accepted = sandboxFor("updating");
+  const current = sandboxFor("current");
+  const updatingWithTargetDigest = sandboxFor("updating", {
+    imageUpdate: { currentImageDigest: TARGET_DIGEST },
+  });
+  const staleCurrent = sandboxFor("current", {
+    imageDigest: OLD_DIGEST,
+    imageUpdate: { currentImageDigest: OLD_DIGEST },
+  });
+  const bff = scriptedOwnerApi([
+    { status: 200, body: { sandbox: available } },
+    { status: 202, body: { sandbox: accepted } },
+    {
+      status: 200,
+      body: { sandbox: updatingWithTargetDigest },
+      headers: { "retry-after": "1" },
+    },
+    {
+      status: 200,
+      body: { sandbox: staleCurrent },
+      headers: { "retry-after": "1" },
+    },
+    { status: 200, body: { sandbox: current } },
+  ]);
+  try {
+    const result = await runCli(
+      updateArgs(["--wait", "--timeout-seconds", "5", "--json"]),
+      { directory, fetchImpl: bff.fetchImpl },
+    );
+    assert.equal(result.exitCode, 0, result.stderr);
+    assert.equal(result.stderr, "");
+    assert.deepEqual(
+      bff.requests.map((request) => `${request.method} ${request.path}`),
+      [
+        `GET ${SANDBOX_PATH}`,
+        `POST ${ACTIONS_PATH}`,
+        `GET ${SANDBOX_PATH}`,
+        `GET ${SANDBOX_PATH}`,
+        `GET ${SANDBOX_PATH}`,
+      ],
+      "a matching digest or current state alone never satisfies convergence",
+    );
+    const output = JSON.parse(result.stdout);
+    assert.equal(output.updated, true);
+    assert.equal(output.state, "current");
+    assert.equal(output.imageDigest, TARGET_DIGEST);
+    assert.deepEqual(output.sandbox, current);
+    assert.deepEqual(output.transitions, ["available", "updating", "current"]);
+    assertNoCredentialLeak(result);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("sandbox update reports an in-progress image update and waits only with --wait", async () => {
   const directory = await mkdtemp(join(tmpdir(), "warpmetal-sandbox-update-"));
   try {
@@ -450,23 +507,120 @@ test("sandbox update --wait times out with a stable code when the image stays in
   }
 });
 
+test("sandbox update --wait bounds the deadline from the initial requests and clamps retries", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "warpmetal-sandbox-update-"));
+  const timeoutSeconds = 1;
+  const requests = [];
+  let index = 0;
+  const fetchImpl = async (url, init = {}) => {
+    const method = init.method || "GET";
+    const pathname = new URL(url).pathname;
+    requests.push(`${method} ${pathname}`);
+    index += 1;
+    if (index <= 2) {
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 300));
+    }
+    if (method === "GET" && pathname === SANDBOX_PATH) {
+      return jsonResponse(200, {
+        sandbox: index === 1 ? sandboxFor("available") : sandboxFor("updating"),
+      });
+    }
+    if (method === "POST" && pathname === ACTIONS_PATH) {
+      return jsonResponse(202, { sandbox: sandboxFor("updating") });
+    }
+    return jsonResponse(404, { error: { message: "unexpected request" } });
+  };
+  try {
+    const startedAt = Date.now();
+    const result = await runCli(
+      updateArgs([
+        "--wait",
+        "--timeout-seconds",
+        String(timeoutSeconds),
+        "--json",
+      ]),
+      { directory, fetchImpl },
+    );
+    const elapsedMs = Date.now() - startedAt;
+    assert.equal(result.exitCode, 8, result.stderr);
+    assert.equal(result.stdout, "");
+    const error = JSON.parse(result.stderr).error;
+    assert.equal(error.code, "sandbox_update_timeout");
+    assert.match(error.message, /last state: updating/i);
+    assert.ok(
+      elapsedMs >= 900,
+      `elapsed ${elapsedMs}ms did not wait for the bounded timeout`,
+    );
+    assert.ok(
+      elapsedMs <= 1500,
+      `elapsed ${elapsedMs}ms exceeded the 1000ms wait bound and tolerance`,
+    );
+    assert.equal(
+      requests.filter((request) => request.startsWith("POST ")).length,
+      1,
+      "the action is sent once before timing out",
+    );
+    assert.equal(requests[0], `GET ${SANDBOX_PATH}`);
+    assert.equal(requests[1], `POST ${ACTIONS_PATH}`);
+    assert.ok(
+      requests.slice(2).every((request) => request.startsWith("GET ")),
+      "the timeout only polls sandbox state",
+    );
+    assertNoCredentialLeak(result);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("sandbox update refuses unsupported, unknown, and older-backend projections without mutating", async () => {
   const directory = await mkdtemp(join(tmpdir(), "warpmetal-sandbox-update-"));
   const cases = [
     {
       label: "unsupported runtime",
       sandbox: sandboxFor("unsupported"),
-      reason: /runtime_not_refresh_capable/,
+      guidance: [
+        /runtime_not_refresh_capable/,
+        /Agent Runtime to >= 0\.1\.24.*create a new sandbox/i,
+      ],
     },
     {
-      label: "unknown image update state",
+      label: "unsupported sandbox being removed",
+      sandbox: sandboxFor("unsupported", {
+        imageUpdate: { reason: "sandbox_not_active" },
+      }),
+      guidance: [/sandbox_not_active/, /being removed or has expired/i],
+    },
+    {
+      label: "unknown image update target",
       sandbox: sandboxFor("unknown"),
-      reason: /target_image_unavailable/,
+      guidance: [
+        /target_image_unavailable/,
+        /production sandbox image target is not configured/i,
+        /retry|configure/i,
+      ],
+    },
+    {
+      label: "unknown runtime version",
+      sandbox: sandboxFor("unknown", {
+        imageUpdate: {
+          targetImageDigest: TARGET_DIGEST,
+          reason: "runtime_version_unknown",
+        },
+      }),
+      guidance: [
+        /runtime_version_unknown/,
+        /version is not reported/i,
+        /upgrade|retry/i,
+      ],
     },
     {
       label: "older backend without imageUpdate",
       sandbox: withoutImageUpdate(sandboxFor("available")),
-      reason: /older backend/i,
+      guidance: [
+        /older backend/i,
+        /update the WarpMetal backend\/CLI/i,
+        /create a new sandbox/i,
+      ],
     },
   ];
   try {
@@ -488,12 +642,9 @@ test("sandbox update refuses unsupported, unknown, and older-backend projections
         "sandbox_image_refresh_unsupported",
         entry.label,
       );
-      assert.match(error.message, entry.reason, entry.label);
-      assert.match(
-        error.message,
-        /upgrade the Agent Runtime to >= 0\.1\.24 or create a new sandbox/i,
-        entry.label,
-      );
+      for (const pattern of entry.guidance) {
+        assert.match(error.message, pattern, `${entry.label}: ${pattern}`);
+      }
       assert.match(error.message, /no update was attempted/i, entry.label);
       assertNoCredentialLeak(result);
     }
@@ -513,6 +664,293 @@ test("sandbox update refuses unsupported, unknown, and older-backend projections
       /Error: .*Agent Runtime to >= 0\.1\.24.*create a new sandbox/i,
     );
     assertNoCredentialLeak(human);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("sandbox update validates the closed available imageUpdate projection before POST", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "warpmetal-sandbox-update-"));
+  const base = imageUpdate("available");
+  const without = (key) => {
+    const { [key]: _omitted, ...rest } = base;
+    return rest;
+  };
+  const cases = [
+    { label: "missing action", projection: without("action") },
+    {
+      label: "missing currentImageDigest",
+      projection: without("currentImageDigest"),
+    },
+    {
+      label: "missing targetImageDigest",
+      projection: without("targetImageDigest"),
+    },
+    { label: "missing reason", projection: without("reason") },
+    {
+      label: "refreshSupported false",
+      projection: { ...base, refreshSupported: false },
+    },
+    {
+      label: "blank currentImageDigest",
+      projection: { ...base, currentImageDigest: "" },
+    },
+    {
+      label: "blank desiredImageDigest",
+      projection: { ...base, desiredImageDigest: " " },
+    },
+    {
+      label: "blank targetImageDigest",
+      projection: { ...base, targetImageDigest: "" },
+    },
+    {
+      label: "wrong state updating",
+      projection: { ...base, state: "updating" },
+    },
+    {
+      label: "wrong state unsupported",
+      projection: { ...base, state: "unsupported" },
+    },
+    {
+      label: "wrong state unrecognized",
+      projection: { ...base, state: "failed" },
+    },
+    {
+      label: "extra projection key",
+      projection: { ...base, unexpected: true },
+    },
+    {
+      label: "oversized reason",
+      projection: { ...base, reason: "x".repeat(65) },
+    },
+    { label: "non-string reason", projection: { ...base, reason: 7 } },
+  ];
+  try {
+    for (const entry of cases) {
+      const sandbox = sandboxFor("available");
+      sandbox.imageUpdate = entry.projection;
+      const bff = scriptedOwnerApi([{ status: 200, body: { sandbox } }]);
+      const result = await runCli(updateArgs(["--json"]), {
+        directory,
+        fetchImpl: bff.fetchImpl,
+      });
+      assert.equal(result.exitCode, 3, `${entry.label}: ${result.stderr}`);
+      assert.equal(result.stdout, "", `${entry.label}: unexpected stdout`);
+      assert.equal(
+        bff.requests.length,
+        1,
+        `${entry.label}: no mutation may be sent`,
+      );
+      assert.equal(bff.requests[0].method, "GET");
+      const error = JSON.parse(result.stderr).error;
+      assert.equal(error.code, "invalid_response", entry.label);
+      assert.match(
+        error.message,
+        /invalid sandbox imageUpdate projection/i,
+        entry.label,
+      );
+      assert.match(error.message, /no update was attempted/i, entry.label);
+      assertNoCredentialLeak(result);
+    }
+
+    const nonObjectSandbox = sandboxFor("available");
+    nonObjectSandbox.imageUpdate = "available";
+    const nonObjectBff = scriptedOwnerApi([
+      { status: 200, body: { sandbox: nonObjectSandbox } },
+    ]);
+    const nonObject = await runCli(updateArgs(["--json"]), {
+      directory,
+      fetchImpl: nonObjectBff.fetchImpl,
+    });
+    assert.equal(nonObject.exitCode, 3, nonObject.stderr);
+    assert.equal(nonObjectBff.requests.length, 1);
+    assert.equal(
+      JSON.parse(nonObject.stderr).error.code,
+      "invalid_response",
+    );
+    assertNoCredentialLeak(nonObject);
+
+    const nullReasonSandbox = sandboxFor("available", {
+      imageUpdate: { reason: null },
+    });
+    const nullReasonBff = scriptedOwnerApi([
+      { status: 200, body: { sandbox: nullReasonSandbox } },
+      { status: 202, body: { sandbox: sandboxFor("updating") } },
+    ]);
+    const nullReason = await runCli(updateArgs(["--json"]), {
+      directory,
+      fetchImpl: nullReasonBff.fetchImpl,
+    });
+    assert.equal(nullReason.exitCode, 0, nullReason.stderr);
+    assert.equal(
+      nullReasonBff.requests.length,
+      2,
+      "a null bounded reason is accepted",
+    );
+    assert.equal(nullReasonBff.requests[1].method, "POST");
+    assertNoCredentialLeak(nullReason);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("sandbox update --wait fails fast when the production target rotates after the patch", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "warpmetal-sandbox-update-"));
+  const available = sandboxFor("available");
+  const accepted = sandboxFor("updating");
+  const rotated = sandboxFor("available", {
+    imageUpdate: {
+      currentImageDigest: TARGET_DIGEST,
+      desiredImageDigest: TARGET_DIGEST,
+      targetImageDigest: WRONG_DIGEST,
+    },
+  });
+  const bff = scriptedOwnerApi([
+    { status: 200, body: { sandbox: available } },
+    { status: 202, body: { sandbox: accepted } },
+    {
+      status: 200,
+      body: { sandbox: rotated },
+      headers: { "retry-after": "1" },
+    },
+  ]);
+  try {
+    const result = await runCli(
+      updateArgs(["--wait", "--timeout-seconds", "10", "--json"]),
+      { directory, fetchImpl: bff.fetchImpl },
+    );
+    assert.equal(result.exitCode, 5, result.stderr);
+    assert.equal(result.stdout, "");
+    assert.deepEqual(
+      bff.requests.map((request) => `${request.method} ${request.path}`),
+      [`GET ${SANDBOX_PATH}`, `POST ${ACTIONS_PATH}`, `GET ${SANDBOX_PATH}`],
+      "target rotation fails on the first poll without another request",
+    );
+    const error = JSON.parse(result.stderr).error;
+    assert.equal(error.code, "sandbox_image_target_changed");
+    assert.match(error.message, /target changed/i);
+    assert.match(error.message, /re-run/i);
+    assert.equal(error.message.includes(TARGET_DIGEST), true);
+    assert.equal(error.message.includes(WRONG_DIGEST), true);
+    assertNoCredentialLeak(result);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("sandbox update --wait fails fast when a poll reports unsupported, unknown, or terminal state", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "warpmetal-sandbox-update-"));
+  const cases = [
+    {
+      label: "unsupported runtime",
+      sandbox: sandboxFor("updating", {
+        imageUpdate: {
+          state: "unsupported",
+          refreshSupported: false,
+          action: null,
+          reason: "runtime_not_refresh_capable",
+        },
+      }),
+      guidance: [
+        /runtime_not_refresh_capable/,
+        /Agent Runtime to >= 0\.1\.24.*create a new sandbox/i,
+      ],
+    },
+    {
+      label: "unsupported sandbox being removed",
+      sandbox: sandboxFor("updating", {
+        imageUpdate: {
+          state: "unsupported",
+          refreshSupported: false,
+          action: null,
+          reason: "sandbox_not_active",
+        },
+      }),
+      guidance: [/sandbox_not_active/, /being removed or has expired/i],
+    },
+    {
+      label: "unknown target unavailable",
+      sandbox: sandboxFor("updating", {
+        imageUpdate: {
+          state: "unknown",
+          targetImageDigest: null,
+          refreshSupported: false,
+          action: null,
+          reason: "target_image_unavailable",
+        },
+      }),
+      guidance: [
+        /target_image_unavailable/,
+        /production sandbox image target is not configured/i,
+        /retry/i,
+      ],
+    },
+    {
+      label: "unknown runtime version",
+      sandbox: sandboxFor("updating", {
+        imageUpdate: {
+          state: "unknown",
+          refreshSupported: false,
+          action: null,
+          reason: "runtime_version_unknown",
+        },
+      }),
+      guidance: [
+        /runtime_version_unknown/,
+        /version is not reported/i,
+        /upgrade|retry/i,
+      ],
+    },
+    {
+      label: "terminal failed sandbox",
+      sandbox: sandboxFor("updating", { observedState: "failed" }),
+      guidance: [/failed state/i, /retry|create a new sandbox/i],
+    },
+    {
+      label: "terminal deleted sandbox",
+      sandbox: sandboxFor("updating", { observedState: "deleted" }),
+      guidance: [/being removed or has expired/i],
+    },
+    {
+      label: "terminal stopped sandbox",
+      sandbox: sandboxFor("updating", { observedState: "stopped" }),
+      guidance: [/stopped/i, /start the sandbox/i],
+    },
+  ];
+  try {
+    for (const entry of cases) {
+      const bff = scriptedOwnerApi([
+        { status: 200, body: { sandbox: sandboxFor("available") } },
+        { status: 202, body: { sandbox: sandboxFor("updating") } },
+        {
+          status: 200,
+          body: { sandbox: entry.sandbox },
+          headers: { "retry-after": "1" },
+        },
+      ]);
+      const result = await runCli(
+        updateArgs(["--wait", "--timeout-seconds", "10", "--json"]),
+        { directory, fetchImpl: bff.fetchImpl },
+      );
+      assert.equal(result.exitCode, 5, `${entry.label}: ${result.stderr}`);
+      assert.equal(result.stdout, "", `${entry.label}: unexpected stdout`);
+      assert.equal(
+        bff.requests.length,
+        3,
+        `${entry.label}: the first failing poll must fail fast`,
+      );
+      assert.deepEqual(
+        bff.requests.map((request) => `${request.method} ${request.path}`),
+        [`GET ${SANDBOX_PATH}`, `POST ${ACTIONS_PATH}`, `GET ${SANDBOX_PATH}`],
+        entry.label,
+      );
+      const error = JSON.parse(result.stderr).error;
+      assert.equal(error.code, "sandbox_update_failed", entry.label);
+      for (const pattern of entry.guidance) {
+        assert.match(error.message, pattern, `${entry.label}: ${pattern}`);
+      }
+      assertNoCredentialLeak(result);
+    }
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -568,6 +1006,48 @@ test("sandbox update human output reports truthful progress without leaking cred
     );
     assert.equal(progressBff.requests.length, 1);
     assertNoCredentialLeak(progressResult);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("sandbox update --wait human output reports exact convergence transitions", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "warpmetal-sandbox-update-"));
+  try {
+    const availableBff = scriptedOwnerApi([
+      { status: 200, body: { sandbox: sandboxFor("available") } },
+      { status: 202, body: { sandbox: sandboxFor("updating") } },
+      { status: 200, body: { sandbox: sandboxFor("current") } },
+    ]);
+    const availableResult = await runCli(
+      updateArgs(["--wait", "--timeout-seconds", "10"]),
+      { directory, fetchImpl: availableBff.fetchImpl },
+    );
+    assert.equal(availableResult.exitCode, 0, availableResult.stderr);
+    assert.equal(availableResult.stderr, "");
+    assert.equal(
+      availableResult.stdout,
+      `Sandbox ${SANDBOX_ID}: harness update available -> updating -> current; image ${TARGET_DIGEST}.\n`,
+    );
+    assert.equal(availableBff.requests.length, 3);
+    assertNoCredentialLeak(availableResult);
+
+    const updatingBff = scriptedOwnerApi([
+      { status: 200, body: { sandbox: sandboxFor("updating") } },
+      { status: 200, body: { sandbox: sandboxFor("current") } },
+    ]);
+    const updatingResult = await runCli(
+      updateArgs(["--wait", "--timeout-seconds", "10"]),
+      { directory, fetchImpl: updatingBff.fetchImpl },
+    );
+    assert.equal(updatingResult.exitCode, 0, updatingResult.stderr);
+    assert.equal(updatingResult.stderr, "");
+    assert.equal(
+      updatingResult.stdout,
+      `Sandbox ${SANDBOX_ID}: harness update updating -> current; image ${TARGET_DIGEST}.\n`,
+    );
+    assert.equal(updatingBff.requests.length, 2);
+    assertNoCredentialLeak(updatingResult);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
