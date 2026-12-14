@@ -312,6 +312,24 @@ Omitted lifetime means persistent. A temporary sandbox requires
 running, and permanently deletes its workspace at expiry. Never describe a
 pending HTTP 202 response as applied; poll runtime, sandbox, and grant state.
 
+Existing sandboxes can move to the current immutable production image without
+recreating their workspace. `sandbox list` and `sandbox get` surface an
+available harness update hint, and `sandbox update` reads the sandbox's own
+closed `imageUpdate` projection—never a caller-supplied digest—to patch in place
+while keeping the incarnation generation. It requires a refresh-capable Agent
+Runtime (>= 0.1.24); unsupported or unknown states fail with
+`sandbox_image_refresh_unsupported` and reason-specific guidance instead of
+claiming an update, and malformed projections fail with `invalid_response`
+before any patch. An `available` projection may report null current/desired
+digests but must carry an immutable target; an inconsistent `current`
+projection is never reported as a no-op (without `--wait` it fails with
+`invalid_response`; with `--wait` it waits for observed convergence). `--wait`
+converges only when the projection reports `current` and both the current
+digest and observed image equal the target; a rotated target fails with
+`sandbox_image_target_changed`, and a poll reporting unsupported, unknown, or
+terminal state fails with `sandbox_update_failed`. See
+[references/runtime.md](references/runtime.md).
+
 Every agent must use a distinct sandbox-specific SSH key. Ask before key
 generation, create one access grant for one sandbox, wait for `applied` plus
 pinned host keys, then connect only through `warpmetal sandbox connect`.

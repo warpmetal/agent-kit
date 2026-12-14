@@ -345,6 +345,9 @@ warpmetal sandbox action \
   --server <serverId> --sandbox <sandboxId> \
   --action <start|stop|restart|make_persistent|refresh_image|patch_image> --confirm <same-action> \
   [--image-digest <image@sha256:digest>] [--wait] --json
+warpmetal sandbox update \
+  --server <serverId> --sandbox <sandboxId> \
+  [--wait] [--timeout-seconds <n>] --json
 warpmetal sandbox delete \
   --server <serverId> --sandbox <sandboxId> --confirm DELETE [--wait] --json
 
@@ -353,6 +356,43 @@ warpmetal tools install --server <serverId> --sandbox <sandboxId> --profile <pro
   [--idempotency-key <key>] [--wait] [--timeout-seconds <n>] --json
 warpmetal tools status --server <serverId> [--wait] [--timeout-seconds <n>] --json
 ```
+
+`sandbox list` and `sandbox get` include each sandbox's `imageUpdate`
+projection; `--json` passes it through unchanged and human output adds
+`harness update available - run warpmetal sandbox update --server <serverId> --sandbox <sandboxId>`
+when an update is available. `sandbox update` reads that closed 7-key
+projection and never accepts a caller-supplied digest; a malformed projection
+exits 3 with code `invalid_response` without sending `patch_image`. An
+`available` projection may report null `currentImageDigest`/`desiredImageDigest`
+for legacy or desired-unset sandboxes but requires an immutable
+`targetImageDigest`, `refreshSupported: true`, and `action: "patch_image"`;
+`current` and `updating` require an immutable target. A converged `current`
+image is a truthful no-op; without `--wait`, an inconsistent initial `current`
+projection exits 3 with code `invalid_response` rather than reporting success.
+An `available` update sends the existing `patch_image` action with exact
+confirmation and the projection's `targetImageDigest` while keeping the
+incarnation generation. Without `--wait`, accepted or already-updating states
+exit 0 reporting `state: "updating"`; with `--wait`, the CLI converges only when
+`imageUpdate.state` is `current` and both the current digest and observed image
+equal the target (an initially stale `current` waits instead of
+short-circuiting), deriving output `state` from the final projection. The
+default 240-second bound (`--timeout-seconds <n>`) includes the initial read,
+patch, and poll sleeps (each clamped to the deadline), checks the deadline
+before `patch_image` and the first poll, and exits 8 with code
+`sandbox_update_timeout` on expiry. A rotated production target in the accepted
+patch or a poll exits 5 with code `sandbox_image_target_changed` and re-run
+guidance; a poll reporting `unsupported`, `unknown`, or a terminal sandbox
+state (including `expired`) exits 5 with code `sandbox_update_failed`. An
+`unsupported` or `unknown` projection, or an
+older backend without `imageUpdate`, exits 5 with code
+`sandbox_image_refresh_unsupported` and reason-specific guidance: upgrade the
+Agent Runtime to >= 0.1.24 or create a new sandbox for
+`runtime_not_refresh_capable`; the sandbox is being removed/expired for
+`sandbox_not_active`; configure/retry for `target_image_unavailable`; upgrade
+the Runtime or retry for `runtime_version_unknown`; update the WarpMetal
+backend/CLI or create a new sandbox when `imageUpdate` is missing. No update is
+claimed. Starting or restarting a sandbox on a refresh-capable Runtime also
+schedules the same in-place image patch when its image is behind.
 
 CLI 0.8.8 manages owner-facing VPS host trust during `runtime install`. With no
 pin for the exact server trust epoch, the confirmed install performs one
