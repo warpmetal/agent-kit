@@ -104,7 +104,14 @@ const SANDBOX_UPDATE_TERMINAL_OBSERVED_STATES = new Set([
   "expiring",
   "deleting",
   "deleted",
+  "expired",
   "failed",
+]);
+const SANDBOX_UPDATE_REMOVING_OBSERVED_STATES = new Set([
+  "expiring",
+  "deleting",
+  "deleted",
+  "expired",
 ]);
 const GRANT_TERMINAL_STATES = new Set(["applied", "revoked", "failed"]);
 const TOOL_SETUP_TERMINAL_STATES = new Set(["ready", "failed", "cancelled"]);
@@ -264,25 +271,32 @@ Sandbox harness updates:
   setup, and continuity records. The CLI validates the sandbox's own closed
   7-key imageUpdate projection and never accepts a caller-supplied digest; a
   malformed projection exits 3 with code invalid_response before any patch.
-  A current image is a truthful no-op. An available update sends the existing
-  patch_image action with exact confirmation. Updating without --wait exits 0
-  after reporting progress. With --wait, the CLI converges only when
-  imageUpdate.state is current and the observed image equals the target; the
-  output state is derived from the final projection. A rotated production
-  target exits 5 with code sandbox_image_target_changed and re-run guidance;
-  a poll reporting unsupported, unknown, or a terminal sandbox state exits 5
-  with code sandbox_update_failed. An unsupported or unknown update state, or
+  An available projection may leave currentImageDigest or desiredImageDigest
+  null (legacy or desired-unset boxes) but requires a digest-pinned
+  targetImageDigest, refreshSupported true, and action patch_image; current
+  and updating require a digest-pinned target. A converged current image is a
+  truthful no-op; without --wait, an inconsistent current projection exits 3
+  with code invalid_response, while with --wait it waits for observed
+  convergence. An available update sends the existing patch_image action with
+  exact confirmation. Updating without --wait exits 0 after reporting progress.
+  With --wait, the CLI converges only when imageUpdate.state is current and
+  both the reported current digest and the observed image equal the target;
+  the output state is derived from the final projection. A rotated
+  production target exits 5 with code sandbox_image_target_changed and re-run
+  guidance; a poll reporting unsupported, unknown, or a terminal sandbox state
+  (stopped, expiring, deleting, deleted, expired, failed) exits 5 with code
+  sandbox_update_failed. An unsupported or unknown update state, or
   an older backend without imageUpdate, exits 5 with code
   sandbox_image_refresh_unsupported and reason-specific guidance (upgrade the
   Agent Runtime to >= 0.1.24 or create a new sandbox, sandbox being
   removed/expired, unconfigured target, unknown runtime version, or update
   backend/CLI); no update is claimed. A bounded --wait timeout (default 240
-  seconds, including the initial read and patch) exits 8 with code
-  sandbox_update_timeout. Starting or restarting a sandbox on a refresh-capable
-  Runtime also schedules the same in-place image patch when the sandbox image
-  is behind. sandbox list and sandbox get human output shows a harness update
-  hint when an update is available; --json passes imageUpdate through
-  unchanged.
+  seconds, including the initial read and patch, and checked before
+  patch_image and the first poll) exits 8 with code sandbox_update_timeout.
+  Starting or restarting a sandbox on a refresh-capable Runtime also schedules
+  the same in-place image patch when the sandbox image is behind. sandbox list
+  and sandbox get human output shows a harness update hint when an update is
+  available; --json passes imageUpdate through unchanged.
 
 Sandbox SSH aliases:
   Refresh the authenticated connection profile before refreshing an existing
@@ -759,13 +773,8 @@ function validateSandboxImageUpdate(imageUpdate) {
   }
   const target = imageUpdate.targetImageDigest;
   if (state === "available") {
-    for (const key of [
-      "currentImageDigest",
-      "desiredImageDigest",
-      "targetImageDigest",
-    ]) {
-      if (!isImmutableImageReference(imageUpdate[key])) return false;
-    }
+    // Legacy and desired-unset boxes can report null current/desired digests.
+    if (!isImmutableImageReference(target)) return false;
   } else {
     if (target !== null && !isImmutableImageReference(target)) return false;
     if ((state === "current" || state === "updating") && target === null) {
@@ -875,11 +884,22 @@ function sandboxUpdateTimeoutError(serverId, sandboxId, lastState) {
   );
 }
 
+function ensureSandboxUpdateBeforeDeadline(
+  serverId,
+  sandboxId,
+  deadline,
+  lastState,
+) {
+  if (Date.now() >= deadline) {
+    throw sandboxUpdateTimeoutError(serverId, sandboxId, lastState);
+  }
+}
+
 function sandboxUpdateTerminalGuidance(sandbox) {
   const observedState = sandbox?.observedState;
   if (
     sandbox?.desiredState === "deleted" ||
-    ["expiring", "deleting", "deleted"].includes(observedState)
+    SANDBOX_UPDATE_REMOVING_OBSERVED_STATES.has(observedState)
   ) {
     return {
       detail: `the sandbox is being removed or has expired (observed state: ${typeof observedState === "string" ? observedState : "deleted"}).`,
@@ -3240,7 +3260,10 @@ async function handleSandboxUpdate(client, store, options, context) {
   }
   let imageUpdate = rawImageUpdate;
   recordSandboxImageState(transitions, imageUpdate.state);
-  if (imageUpdate.state === "current") {
+  if (
+    imageUpdate.state === "current" &&
+    sandboxImageConverged(sandbox, imageUpdate, imageUpdate.targetImageDigest)
+  ) {
     const output = sandboxUpdateOutput({
       updated: false,
       state: imageUpdate.state,
@@ -3255,6 +3278,11 @@ async function handleSandboxUpdate(client, store, options, context) {
     emit(context.stdout, output, context.json, sandboxUpdateHuman(output));
     return 0;
   }
+  if (imageUpdate.state === "current" && !wait) {
+    throw invalidSandboxImageUpdateError(
+      "WarpMetal returned an invalid sandbox imageUpdate projection: state current is inconsistent with the observed image and current digest; no update was attempted.",
+    );
+  }
   if (imageUpdate.state === "unsupported" || imageUpdate.state === "unknown") {
     throw sandboxImageUnavailableError(
       sandboxId,
@@ -3264,6 +3292,14 @@ async function handleSandboxUpdate(client, store, options, context) {
   let targetImageDigest = imageUpdate.targetImageDigest;
   let updated = false;
   if (imageUpdate.state === "available") {
+    if (wait) {
+      ensureSandboxUpdateBeforeDeadline(
+        serverId,
+        sandboxId,
+        deadline,
+        imageUpdate.state,
+      );
+    }
     const key =
       stringOption(options, "idempotency-key") ||
       idempotencyKey("sandbox-patch_image");
@@ -3305,8 +3341,26 @@ async function handleSandboxUpdate(client, store, options, context) {
         imageUpdate.targetImageDigest,
       );
     }
+    if (
+      imageUpdate.state === "current" &&
+      !sandboxImageConverged(sandbox, imageUpdate, targetImageDigest) &&
+      !wait
+    ) {
+      throw invalidSandboxImageUpdateError(
+        "WarpMetal returned an invalid sandbox imageUpdate projection in the sandbox action response: state current is inconsistent with the observed image and current digest.",
+      );
+    }
   }
-  if (wait) {
+  if (
+    wait &&
+    !sandboxImageConverged(sandbox, imageUpdate, targetImageDigest)
+  ) {
+    ensureSandboxUpdateBeforeDeadline(
+      serverId,
+      sandboxId,
+      deadline,
+      imageUpdate.state,
+    );
     const polled = await pollSandboxImageUpdate(
       client,
       serverId,

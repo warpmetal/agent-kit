@@ -320,8 +320,12 @@ while keeping the incarnation generation. It requires a refresh-capable Agent
 Runtime (>= 0.1.24); unsupported or unknown states fail with
 `sandbox_image_refresh_unsupported` and reason-specific guidance instead of
 claiming an update, and malformed projections fail with `invalid_response`
-before any patch. `--wait` converges only when the projection reports `current`
-with the observed target image; a rotated target fails with
+before any patch. An `available` projection may report null current/desired
+digests but must carry an immutable target; an inconsistent `current`
+projection is never reported as a no-op (without `--wait` it fails with
+`invalid_response`; with `--wait` it waits for observed convergence). `--wait`
+converges only when the projection reports `current` and both the current
+digest and observed image equal the target; a rotated target fails with
 `sandbox_image_target_changed`, and a poll reporting unsupported, unknown, or
 terminal state fails with `sandbox_update_failed`. See
 [references/runtime.md](references/runtime.md).

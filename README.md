@@ -431,20 +431,26 @@ See the complete [Work commands](docs/agent-work-cli.md),
   requires the exact requested image digest even when the old container is
   still running at that generation. Other actions refuse `--image-digest`.
 - `sandbox update` reads the sandbox's own closed 7-key `imageUpdate`
-  projection and never accepts a caller-supplied digest. A current image is a
-  truthful no-op; an available update sends the production target through the
-  existing `patch_image` action; `updating` reports progress or waits for
-  `current`. `--wait` converges only when `imageUpdate.state` is `current` and
-  the observed image matches the target; a rotated production target exits 5
-  with code `sandbox_image_target_changed`, and a poll that reports
-  `unsupported`, `unknown`, or a terminal sandbox state exits 5 with code
-  `sandbox_update_failed`. An unsupported or unknown projection, or an older
-  backend without `imageUpdate`, exits 5 with code
-  `sandbox_image_refresh_unsupported` and reason-specific guidance instead of
-  claiming an update; a malformed projection exits 3 with code
-  `invalid_response` before any mutation. Starting or restarting an older
-  sandbox on a refresh-capable Runtime also schedules the same in-place image
-  patch.
+  projection and never accepts a caller-supplied digest. A converged `current`
+  image is a truthful no-op; an `available` update sends the production target
+  through the existing `patch_image` action; `updating` reports progress or
+  waits for `current`. An `available` projection may report null
+  `currentImageDigest`/`desiredImageDigest` (legacy or desired-unset boxes) but
+  must carry an immutable `targetImageDigest`; `current` and `updating` require
+  an immutable target. `--wait` converges only when `imageUpdate.state` is
+  `current` and both `currentImageDigest` and the observed `sandbox.imageDigest`
+  equal the target; a rotated production target exits 5 with code
+  `sandbox_image_target_changed`, and a poll that reports `unsupported`,
+  `unknown`, or a terminal sandbox state (`stopped`, `expiring`, `deleting`,
+  `deleted`, `expired`, or `failed`) exits 5 with code `sandbox_update_failed`.
+  An unsupported or unknown projection, or an older backend without
+  `imageUpdate`, exits 5 with code `sandbox_image_refresh_unsupported` and
+  reason-specific guidance instead of claiming an update; a malformed
+  projection exits 3 with code `invalid_response` before any mutation, and an
+  inconsistent `current` projection is never reported as a no-op (without
+  `--wait` it exits 3; with `--wait` it waits for observed convergence).
+  Starting or restarting an older sandbox on a refresh-capable Runtime also
+  schedules the same in-place image patch.
 - Guarded reload powers the server off first. Runtime-enabled reload requires a
   second acknowledgment because all sandbox workspaces are erased. WarpMetal
   places the approved signed Runtime bootstrap in reload cloud-init
@@ -532,31 +538,45 @@ warpmetal sandbox update --server <serverId> --sandbox <sandboxId> --wait --json
 `sandbox update` reads the sandbox's own closed 7-key `imageUpdate` projection
 (`state`, `currentImageDigest`, `desiredImageDigest`, `targetImageDigest`,
 `refreshSupported`, `action`, `reason`) and never accepts a caller-supplied
-image digest. Before any mutation the CLI validates that closed shape; a
-malformed projection, including an `available` state without a digest-pinned
-`patch_image` target or a bounded string/null reason, exits 3 with code
-`invalid_response` and sends no `patch_image` request.
+image digest. Before any mutation the CLI validates that closed shape:
+`refreshSupported` must be boolean, non-`available` states must report a null
+`action`, and `available` requires `refreshSupported: true`,
+`action: "patch_image"`, and a digest-pinned `targetImageDigest`. `available`
+may report `null` `currentImageDigest`/`desiredImageDigest` for legacy or
+desired-unset sandboxes; `current` and `updating` require a digest-pinned
+target. A malformed projection, including a bounded string/null `reason`
+violation, exits 3 with code `invalid_response` and sends no `patch_image`
+request.
 
-A `current` image prints a truthful no-op and exits 0. An `available` update
-sends the existing `patch_image` action with exact `confirm: "patch_image"`
-confirmation and the projection's `targetImageDigest`; the in-place patch
-keeps the incarnation generation, so workspace, setup, and continuity records
-stay valid while active sessions briefly disconnect. Without `--wait`, both
-an accepted patch and an already-updating sandbox exit 0 while reporting
-`state: "updating"`.
+A `current` projection prints a truthful no-op and exits 0 only when the
+observed `sandbox.imageDigest` and `imageUpdate.currentImageDigest` both equal
+`targetImageDigest`; without `--wait`, an inconsistent initial `current`
+projection exits 3 with code `invalid_response` instead of claiming success.
+An `available` update sends the existing `patch_image` action with exact
+`confirm: "patch_image"` confirmation and the projection's
+`targetImageDigest`; the in-place patch keeps the incarnation generation, so
+workspace, setup, and continuity records stay valid while active sessions
+briefly disconnect. Without `--wait`, both an accepted patch and an
+already-updating sandbox exit 0 while reporting `state: "updating"`, and an
+accepted `current` projection that contradicts the observed image exits 3 with
+code `invalid_response`.
 
-With `--wait`, the CLI polls until `imageUpdate.state` is `current` and the
-observed image equals the target; the final output `state` is derived from
-the final projection and is never forced to `current`. The default wait bound
-is 240 seconds (`--timeout-seconds <n>`), and it includes the initial sandbox
-read, the `patch_image` request, and every poll; each retry sleep is clamped
-to the remaining deadline. An expired wait exits 8 with code
-`sandbox_update_timeout`. If the production target rotates mid-wait
-(`targetImageDigest` no longer equals the target accepted by this invocation),
-the CLI fails fast with exit 5 and code `sandbox_image_target_changed` and
-guidance to re-run. If a poll reports `unsupported`, `unknown`, or a terminal
-sandbox state (`stopped`, `expiring`, `deleting`, `deleted`, or `failed`), the
-CLI fails fast with exit 5 and code `sandbox_update_failed`.
+With `--wait`, the CLI polls until `imageUpdate.state` is `current` and both
+the reported current digest and the observed `sandbox.imageDigest` equal the
+target; an initially stale `current` projection is not treated as a no-op and
+waits for observed convergence. The final output `state` is derived from the
+final projection and is never forced to `current`. The default wait bound is
+240 seconds (`--timeout-seconds <n>`), and it includes the initial sandbox
+read, the `patch_image` request, and every poll; the CLI checks the deadline
+before sending `patch_image` and before the first poll, and each retry sleep is
+clamped to the remaining deadline. An expired wait exits 8 with code
+`sandbox_update_timeout`. If the accepted patch or a poll reports a rotated
+production target (`targetImageDigest` no longer equals the target accepted by
+this invocation), the CLI fails fast with exit 5 and code
+`sandbox_image_target_changed` and guidance to re-run. If a poll reports
+`unsupported`, `unknown`, or a terminal sandbox state (`stopped`, `expiring`,
+`deleting`, `deleted`, `expired`, or `failed`), the CLI fails fast with exit 5
+and code `sandbox_update_failed`.
 
 An `unsupported` or `unknown` projection, or an older backend without
 `imageUpdate`, exits 5 with code `sandbox_image_refresh_unsupported` and
